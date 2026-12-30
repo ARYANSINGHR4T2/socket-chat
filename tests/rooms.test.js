@@ -1,0 +1,105 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import app from '../worker/index.js'
+import {localDB} from '../scripts/local-db.mjs'
+const room='a'.repeat(32),owner='b'.repeat(32),guest='c'.repeat(32),extra='d'.repeat(32),offer='x'.repeat(512),answer='y'.repeat(512)
+function setup(){
+  const DB=localDB()
+  const call=(op,data,headers={})=>app.fetch(new Request('https://example.test/pair/'+op,{
+    method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(data)
+  }),{DB})
+  const start=()=>call('create',{room,owner,offer})
+  const rows=()=>DB.sqlite.prepare('SELECT * FROM pairing').all()
+  return {call,DB,start,rows}
+}
+test('a room holds only connection setup and is removed on close',async()=>{
+ const {start,call,rows}=setup()
+ assert.equal((await start()).status,200)
+ const data=rows()[0]
+ assert.notEqual(data.room,room)
+ assert.notEqual(data.owner_digest,owner)
+ assert.deepEqual(Object.keys(data),['room','owner_digest','guest_digest','offer','answer','expires','route'])
+ assert.deepEqual(await (await call('poll',{owner,room})).json(),{claimed:false,answer:null})
+ assert.deepEqual(await (await call('claim',{room,guest})).json(),{offer})
+ assert.equal((await call('answer',{room,guest,answer})).status,200)
+ assert.equal(rows()[0].offer,null)
+ assert.deepEqual(await (await call('poll',{room,owner})).json(),{claimed:true,answer})
+ await call('close',{room,token:owner})
+ assert.equal(rows().length,0)
+ assert.equal((await call('claim',{room,guest})).status,410)
+})
+test('only one guest can claim a link, including simultaneous requests',async()=>{
+ const {start,call}=setup()
+ await start()
+ const trials=await Promise.all([guest,extra].map(g=>call('claim',{room,guest:g})))
+ assert.deepEqual(trials.map(r=>r.status).sort(),[200,410])
+})
+test('role restrictions, one answer and cancellation',async()=>{
+ const {start,call,rows}=setup()
+ await start()
+ assert.equal((await call('poll',{room,owner:guest})).status,410)
+ assert.equal((await call('answer',{room,guest,answer})).status,410)
+ await call('claim',{room,guest})
+ assert.equal((await call('answer',{room,guest:extra,answer})).status,410)
+ assert.equal((await call('answer',{room,guest,answer})).status,200)
+ assert.equal((await call('answer',{room,guest,answer})).status,410)
+ await call('close',{room,token:extra})
+ assert.equal(rows().length,1)
+ await call('close',{room,token:guest})
+ assert.equal(rows().length,0)
+})
+test('expired invites are unavailable and swept on next creation',async()=>{
+ const {start,DB,call,rows}=setup()
+ await start()
+ DB.sqlite.exec('UPDATE pairing SET expires=0')
+ assert.equal((await call('claim',{room,guest})).status,410)
+ assert.equal((await call('poll',{room,owner})).status,410)
+ assert.equal((await call('create',{room:extra,owner,offer})).status,200)
+ assert.equal(rows().length,1)
+})
+test('setup rejects chat text, oversized or cross-site requests',async()=>{
+ const {call,rows}=setup()
+ assert.equal((await call('messages',{room,text:'test'})).status,404)
+ assert.equal((await call('create',{room,owner,offer,text:'test'})).status,400)
+ assert.equal((await call('create',{room,owner,offer:'x'.repeat(26000)})).status,400)
+ assert.equal((await call('create',{room,owner,offer},{'sec-fetch-site':'cross-site'})).status,403)
+ assert.equal(rows().length,0)
+})
+test('no local persistence, HTTP chat endpoints or third-party scripts',async()=>{
+ const resp=await app.fetch(new Request('https://example.test/room.js'))
+ const client=await resp.text()
+ assert.match(resp.headers.get('cache-control'),/no-store/)
+ assert.doesNotMatch(client,/localStorage|sessionStorage|indexedDB|sendBeacon|document\.cookie/)
+ assert.match(resp.headers.get('content-security-policy'), /connect-src 'self' wss:\/\/itty\.ws;/)
+ assert.equal(client.match(/fetch\(/g).length,2)
+ assert.match(client,/s\.channel\.send\(JSON\.stringify\(packet\)\)/)
+ assert.doesNotThrow(()=>new Function(client))
+})
+
+test('relay needs both votes, role checks, and a claimed, answered room',async()=>{
+ const {start,call,rows}=setup()
+ await start()
+ const choose=(token,choice='relay')=>call('route',{room,token,choice})
+ assert.equal((await choose(owner)).status,410)
+ await call('claim',{room,guest})
+ assert.equal((await choose(guest)).status,410)
+ await call('answer',{room,guest,answer})
+ assert.equal((await choose(extra)).status,410)
+ assert.equal((await choose(guest,'text')).status,400)
+ assert.equal((await choose(guest,'wait')).status,200)
+ assert.equal(rows()[0].route,0)
+ for(let i=0;i<2;i++)assert.deepEqual(await (await choose(guest)).json(),{route:2})
+ assert.deepEqual(await (await choose(owner)).json(),{route:3})
+ assert.deepEqual(await (await choose(owner,'direct')).json(),{route:3})
+ await call('close',{room,token:guest})
+ assert.equal((await choose(owner)).status,410)
+})
+test('a successful direct connection wins over a pending relay vote',async()=>{
+ const {start,call}=setup()
+ await start()
+ await call('claim',{room,guest})
+ await call('answer',{room,guest,answer})
+ for(const [token,choice,route] of [[owner,'relay',1],[guest,'direct',4],[guest,'relay',4],[owner,'wait',4]]){
+   assert.deepEqual(await (await call('route',{room,token,choice})).json(),{route})
+ }
+})
